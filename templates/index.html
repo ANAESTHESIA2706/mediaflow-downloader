@@ -19,10 +19,12 @@
 
   <div class="app-shell">
     <header class="hero">
-      <div class="badge-pill">100% Local • Ad-Free • Open Source</div>
+      <div class="badge-pill" id="heroBadge">
+        {% if cloud_mode %}Cloud Streaming • Ad-Free • Open Source{% else %}100% Local • Ad-Free • Open Source{% endif %}
+      </div>
       <h1 class="brand-title">MediaFlow</h1>
       <p class="brand-subtitle">
-        Download public videos and lossless audio locally in maximum quality using Python, Flask, yt-dlp, and FFmpeg.
+        Download public videos and lossless audio in maximum quality using Python, Flask, yt-dlp, and FFmpeg.
       </p>
       <div class="platform-strip">
         <span class="platform-chip">YouTube</span>
@@ -177,8 +179,12 @@
       </section>
     </main>
 
-    <footer class="footer-note">
+    <footer class="footer-note" id="footerNote">
+      {% if cloud_mode %}
+      Cloud mode streams downloads directly to your device without storing files on the server. Supports public, non-DRM media only.
+      {% else %}
       Runs locally on <code>127.0.0.1:5000</code>. Supports public, non-DRM media only. Please respect copyright and platform terms.
+      {% endif %}
     </footer>
   </div>
 

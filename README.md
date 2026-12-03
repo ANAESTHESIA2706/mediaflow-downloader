@@ -24,6 +24,9 @@
 
 ## Quick Start
 
+### Deploy to Vercel
+MediaFlow includes a `Dockerfile.vercel` container configuration with Python 3.11, FFmpeg, and Node.js. When running on Vercel (`VERCEL=1` / `MEDIAFLOW_CLOUD=1`), it automatically switches to stateless **Cloud Streaming Mode** (`/api/direct-download`), streaming files directly to each visitor's browser and cleaning up temporary files immediately.
+
 ### Option A: 1-Click Windows Launcher
 Double-click `start.bat` to create the virtual environment (if needed), install dependencies, open `http://127.0.0.1:5000`, and start the server.
 

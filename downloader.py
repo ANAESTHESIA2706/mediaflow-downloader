@@ -1,5 +1,7 @@
+import os
 import re
 import shutil
+import tempfile
 import threading
 import time
 import uuid
@@ -150,6 +152,11 @@ def detect_platform(url: str) -> str:
 def is_ffmpeg_available() -> bool:
     """Return True if FFmpeg is available on PATH."""
     return shutil.which("ffmpeg") is not None
+
+
+def is_cloud_mode() -> bool:
+    """Return True when running in a stateless cloud/Vercel environment."""
+    return os.environ.get("VERCEL") == "1" or os.environ.get("MEDIAFLOW_CLOUD") == "1"
 
 
 def is_valid_netscape_cookies(content: str) -> bool:
@@ -306,12 +313,33 @@ class DownloadManager:
                 self.cookie_mode = "auto"
         return self.get_auth_status()
 
-    def _apply_cookie_opts(self, ydl_opts: dict, browser_override: str | None = None):
+    def _apply_cookie_opts(
+        self,
+        ydl_opts: dict,
+        browser_override: str | None = None,
+        cookies_text: str | None = None,
+        temp_cookie_dir: Path | None = None,
+    ):
         """Attach JS runtimes and cookiefile/browser auth options to yt-dlp."""
         js_runtimes = detect_js_runtimes()
         if js_runtimes:
             ydl_opts["js_runtimes"] = js_runtimes
             ydl_opts["remote_components"] = ["ejs:github"]
+
+        if cookies_text:
+            if not is_valid_netscape_cookies(cookies_text):
+                raise ValueError(
+                    "Invalid format. Please upload a Netscape-format cookies.txt file exported from your browser."
+                )
+            cookie_root = temp_cookie_dir or Path(tempfile.mkdtemp(prefix="mf_cookie_"))
+            cookie_path = cookie_root / "cookies.txt"
+            cookie_path.write_text(cookies_text, encoding="utf-8")
+            ydl_opts["cookiefile"] = str(cookie_path)
+            ydl_opts["_temp_cookie_dir"] = str(cookie_root)
+            return
+
+        if is_cloud_mode():
+            return
 
         if browser_override is not None:
             if browser_override in ALLOWED_COOKIE_BROWSERS:
@@ -343,7 +371,7 @@ class DownloadManager:
         except DownloadCancelledError:
             raise
         except Exception as initial_exc:
-            if mode != "auto" or not is_auth_required_error(initial_exc):
+            if is_cloud_mode() or mode != "auto" or not is_auth_required_error(initial_exc):
                 raise
 
             candidates = [b for b in ALLOWED_COOKIE_BROWSERS if b != cached_auto]
@@ -381,11 +409,15 @@ class DownloadManager:
                 ) from initial_exc
             raise
 
-    def fetch_info(self, url: str) -> dict:
+    def fetch_info(self, url: str, cookies_text: str | None = None) -> dict:
         """Fetch media metadata without downloading the media file."""
         url = url.strip()
         if not validate_url(url):
             raise ValueError("Please enter a valid http:// or https:// URL.")
+
+        temp_cookie_dir: Path | None = None
+        if cookies_text:
+            temp_cookie_dir = Path(tempfile.mkdtemp(prefix="mf_info_cookie_"))
 
         def build_opts(browser_override: str | None) -> dict:
             opts = {
@@ -394,7 +426,13 @@ class DownloadManager:
                 "noplaylist": True,
                 "skip_download": True,
             }
-            self._apply_cookie_opts(opts, browser_override=browser_override)
+            self._apply_cookie_opts(
+                opts,
+                browser_override=browser_override,
+                cookies_text=cookies_text,
+                temp_cookie_dir=temp_cookie_dir,
+            )
+            opts.pop("_temp_cookie_dir", None)
             return opts
 
         def run_extract(opts: dict) -> dict:
@@ -404,7 +442,12 @@ class DownloadManager:
                     raise ValueError("Could not extract media metadata.")
                 return info
 
-        info = self._run_ydl_with_auto_fallback(url, build_opts, run_extract)
+        try:
+            info = self._run_ydl_with_auto_fallback(url, build_opts, run_extract)
+        finally:
+            if temp_cookie_dir:
+                shutil.rmtree(temp_cookie_dir, ignore_errors=True)
+
         return {
             "title": info.get("title") or "Untitled Media",
             "uploader": info.get("uploader") or info.get("channel") or "Unknown Creator",
@@ -413,6 +456,101 @@ class DownloadManager:
             "platform": detect_platform(url),
             "url": url,
         }
+
+    def download_to_temp(
+        self,
+        url: str,
+        quality: str = "best",
+        cookies_text: str | None = None,
+    ) -> tuple[Path, Path, str]:
+        """Download media synchronously into an isolated temp folder for direct HTTP streaming."""
+        url = url.strip()
+        if not validate_url(url):
+            raise ValueError(f"Invalid URL: {url}")
+
+        if quality not in QUALITY_PROFILES:
+            quality = "best"
+
+        profile = QUALITY_PROFILES[quality]
+        tmpdir = Path(tempfile.mkdtemp(prefix="mf_stream_"))
+        hook_state: dict = {}
+
+        def postprocessor_hook(d: dict):
+            if d.get("status") == "finished":
+                filepath = (d.get("info_dict") or {}).get("filepath")
+                if filepath:
+                    hook_state["postprocessed_file"] = filepath
+
+        def progress_hook(d: dict):
+            if d.get("status") == "finished" and d.get("filename"):
+                hook_state["downloaded_file"] = d["filename"]
+
+        try:
+            ydl_opts = {
+                "outtmpl": str(tmpdir / "%(title).80s [%(id)s].%(ext)s"),
+                "windowsfilenames": True,
+                "noplaylist": True,
+                "quiet": True,
+                "no_warnings": True,
+                "format": profile["format"],
+                "progress_hooks": [progress_hook],
+                "postprocessor_hooks": [postprocessor_hook],
+            }
+            if profile["audio_only"]:
+                pp = {
+                    "key": "FFmpegExtractAudio",
+                    "preferredcodec": profile["codec"],
+                }
+                if profile["bitrate"] != "0":
+                    pp["preferredquality"] = profile["bitrate"]
+                ydl_opts["postprocessors"] = [pp]
+            else:
+                ydl_opts["merge_output_format"] = profile["merge_output_format"]
+
+            self._apply_cookie_opts(
+                ydl_opts,
+                cookies_text=cookies_text,
+                temp_cookie_dir=tmpdir,
+            )
+            ydl_opts.pop("_temp_cookie_dir", None)
+
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True) or {}
+                title = info.get("title") or "Downloaded Media"
+                candidates: list[str] = []
+                if hook_state.get("postprocessed_file"):
+                    candidates.append(hook_state["postprocessed_file"])
+                requested = info.get("requested_downloads")
+                if requested and isinstance(requested, list) and requested[0].get("filepath"):
+                    candidates.append(requested[0]["filepath"])
+                if hook_state.get("downloaded_file"):
+                    candidates.append(hook_state["downloaded_file"])
+                if isinstance(info, dict):
+                    prepared = ydl.prepare_filename(info)
+                    ext = profile["codec"] if profile["audio_only"] else profile["merge_output_format"]
+                    candidates.append(str(Path(prepared).with_suffix(f".{ext}")))
+                    candidates.append(prepared)
+
+                output_path: Path | None = None
+                for cand in candidates:
+                    p = Path(cand)
+                    if p.is_file() and p.resolve().parent == tmpdir.resolve() and p.name != "cookies.txt":
+                        output_path = p
+                        break
+
+                if not output_path:
+                    for entry in tmpdir.iterdir():
+                        if entry.is_file() and entry.name != "cookies.txt":
+                            output_path = entry
+                            break
+
+                if not output_path:
+                    raise RuntimeError("Download finished but no output media file was produced.")
+
+                return tmpdir, output_path, title
+        except Exception:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+            raise
 
     def start_download(self, url: str, quality: str = "best") -> dict:
         """Queue a single background download job and return its initial state."""

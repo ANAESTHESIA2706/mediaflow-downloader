@@ -352,3 +352,51 @@ def test_auto_browser_cookie_fallback(tmp_path: Path):
         auth_status = client.get("/api/auth/cookies").get_json()
         assert auth_status["auto_browser"] == "firefox"
 
+
+def test_cloud_mode_direct_streaming_download(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("MEDIAFLOW_CLOUD", "1")
+    app = create_app(download_dir=tmp_path)
+    app.config["TESTING"] = True
+    client = app.test_client()
+
+    health = client.get("/api/health").get_json()
+    assert health["cloud_mode"] is True
+    assert health["auth"]["mode"] == "cloud"
+
+    # Server-side cookie persistence is blocked in cloud mode
+    assert client.post("/api/auth/cookies", json={"mode": "browser", "browser": "firefox"}).status_code == 400
+
+    seen_opts = []
+
+    class CloudFakeYDL(FakeYoutubeDL):
+        def __init__(self, opts):
+            outtmpl = opts["outtmpl"]
+            target_dir = Path(outtmpl).parent
+            super().__init__(opts, target_dir)
+
+    def ydl_factory(opts):
+        seen_opts.append(dict(opts))
+        assert Path(opts["cookiefile"]).is_file()
+        return CloudFakeYDL(opts)
+
+    valid_cookies = (
+        "# Netscape HTTP Cookie File\n"
+        ".youtube.com\tTRUE\t/\tTRUE\t1893456000\tSID\texample_value\n"
+    )
+
+    with patch("downloader.yt_dlp.YoutubeDL", side_effect=ydl_factory):
+        res = client.post(
+            "/api/direct-download",
+            json={
+                "url": "https://www.youtube.com/watch?v=abc123",
+                "quality": "720p",
+                "cookies_text": valid_cookies,
+            },
+        )
+        assert res.status_code == 200
+        assert res.data == b"fake-media-payload"
+        assert "X-MediaFlow-Filename" in res.headers
+        assert "attachment" in res.headers.get("Content-Disposition", "")
+        # Temp dir cleaned up after stream completes
+        assert not Path(seen_opts[0]["cookiefile"]).parent.exists()
+

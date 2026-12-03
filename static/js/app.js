@@ -1,7 +1,11 @@
 const state = {
   pollTimer: null,
   previousCompleted: new Set(),
+  cloudMode: false,
+  cloudJobs: [],
 };
+
+const CLOUD_COOKIES_KEY = "mediaflow_session_cookies";
 
 const PLAYABLE_VIDEO_EXTS = new Set(["MP4", "WEBM", "MOV", "M4V"]);
 const PLAYABLE_AUDIO_EXTS = new Set(["MP3", "WAV", "M4A", "OGG", "OPUS", "AAC", "FLAC"]);
@@ -111,9 +115,48 @@ async function checkHealth() {
     if (!res.ok) return;
     const data = await res.json();
     el.healthWarning.classList.toggle("hidden", Boolean(data.ffmpeg_available));
-    if (data.auth) applyAuthStatus(data.auth);
+    state.cloudMode = Boolean(data.cloud_mode);
+    if (state.cloudMode) {
+      configureCloudUi();
+    } else if (data.auth) {
+      applyAuthStatus(data.auth);
+    }
   } catch {
     // Non-fatal
+  }
+}
+
+function getSessionCookiesText() {
+  try {
+    return sessionStorage.getItem(CLOUD_COOKIES_KEY) || "";
+  } catch {
+    return "";
+  }
+}
+
+function configureCloudUi() {
+  const libraryTab = document.querySelector('.tab-btn[data-tab="library"]');
+  if (libraryTab) libraryTab.classList.add("hidden");
+
+  el.authModeSelect.parentElement.classList.add("hidden");
+  const authHelp = el.authDetails.querySelector(".auth-help");
+  if (authHelp) {
+    authHelp.innerHTML =
+      'In Cloud Mode, if YouTube asks to <em>"Sign in to confirm you\'re not a bot"</em>, attach your own <code>cookies.txt</code> below. It stays in your browser session only and is never shared.';
+  }
+  updateCloudCookieBadge();
+}
+
+function updateCloudCookieBadge() {
+  const txt = getSessionCookiesText();
+  el.authStatusBadge.classList.remove("active", "warn");
+  if (txt) {
+    el.authStatusBadge.textContent = "Session cookies.txt Active";
+    el.authStatusBadge.classList.add("active");
+    el.deleteCookiesBtn.classList.remove("hidden");
+  } else {
+    el.authStatusBadge.textContent = "Optional (Public Mode)";
+    el.deleteCookiesBtn.classList.add("hidden");
   }
 }
 
@@ -194,6 +237,23 @@ el.cookiesFileInput.addEventListener("change", async () => {
   const file = el.cookiesFileInput.files?.[0];
   if (!file) return;
 
+  if (state.cloudMode) {
+    try {
+      const text = await file.text();
+      if (!text.includes("Netscape HTTP Cookie File") && !text.includes("\t")) {
+        throw new Error("Invalid Netscape cookies.txt format.");
+      }
+      sessionStorage.setItem(CLOUD_COOKIES_KEY, text);
+      updateCloudCookieBadge();
+      showToast("cookies.txt loaded for this browser session only.", "success");
+    } catch (err) {
+      showToast(err.message || "Could not read cookies.txt.", "error");
+    } finally {
+      el.cookiesFileInput.value = "";
+    }
+    return;
+  }
+
   const formData = new FormData();
   formData.append("file", file);
   el.uploadCookiesBtn.disabled = true;
@@ -223,6 +283,16 @@ el.cookiesFileInput.addEventListener("change", async () => {
 });
 
 el.deleteCookiesBtn.addEventListener("click", async () => {
+  if (state.cloudMode) {
+    try {
+      sessionStorage.removeItem(CLOUD_COOKIES_KEY);
+    } catch {
+      // ignore
+    }
+    updateCloudCookieBadge();
+    showToast("Session cookies.txt cleared.", "info");
+    return;
+  }
   try {
     const res = await fetch("/api/auth/cookies", { method: "DELETE" });
     const data = await res.json();
@@ -292,10 +362,15 @@ el.previewBtn.addEventListener("click", async () => {
   el.previewBtn.textContent = "Loading...";
 
   try {
+    const payload = { url };
+    if (state.cloudMode) {
+      const cookiesText = getSessionCookiesText();
+      if (cookiesText) payload.cookies_text = cookiesText;
+    }
     const res = await fetch("/api/info", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ url }),
+      body: JSON.stringify(payload),
     });
     const data = await res.json();
     if (!res.ok) throw new Error(data.error || "Could not fetch preview.");
@@ -315,11 +390,151 @@ el.previewBtn.addEventListener("click", async () => {
   }
 });
 
+function renderJobs(jobs) {
+  if (!jobs.length) {
+    el.queueSection.classList.add("hidden");
+    stopPolling();
+    return false;
+  }
+
+  el.queueSection.classList.remove("hidden");
+  let hasActive = false;
+  let newlyFinished = false;
+
+  el.jobsList.innerHTML = jobs
+    .map((job) => {
+      const isActive = ["queued", "downloading", "processing"].includes(job.status);
+      if (isActive) hasActive = true;
+      if (!state.cloudMode && job.status === "completed" && !state.previousCompleted.has(job.id)) {
+        state.previousCompleted.add(job.id);
+        newlyFinished = true;
+      }
+      if (job.status === "error") {
+        maybePromptCookies(job.error);
+      }
+
+      const isError = job.status === "error" || job.status === "cancelled";
+      const barClass = job.status === "completed" ? "done" : isError ? "err" : "";
+      const width = isError ? 100 : Math.max(2, job.progress || 0);
+
+      const actionBtn =
+        !state.cloudMode && isActive
+          ? `<button class="btn btn-danger btn-xs" data-job-action="cancel" data-job-id="${escapeHtml(job.id)}">Cancel</button>`
+          : !state.cloudMode && isError
+          ? `<button class="btn btn-secondary btn-xs" data-job-action="retry" data-job-id="${escapeHtml(job.id)}">Retry</button>`
+          : "";
+
+      return `
+        <div class="job-item">
+          <div class="job-top">
+            <div>
+              <div class="job-title">${escapeHtml(job.title)}</div>
+              <div class="job-meta">${escapeHtml(job.platform)} • ${escapeHtml(job.quality_label)}</div>
+            </div>
+            <div class="job-badges">
+              ${actionBtn}
+              <span class="status-badge status-${escapeHtml(job.status)}">${escapeHtml(job.status)}</span>
+            </div>
+          </div>
+          <div class="progress-track">
+            <div class="progress-fill ${barClass}" style="width: ${width}%"></div>
+          </div>
+          <div class="job-foot">
+            <span>${job.status === "completed" ? (state.cloudMode ? "Saved to your device" : "Saved to downloads/") : `${Math.round(job.progress || 0)}%`}</span>
+            <span>${escapeHtml(job.speed)}${job.eta ? ` • ETA ${escapeHtml(job.eta)}` : ""}</span>
+          </div>
+          ${job.error ? `<div class="job-error">${escapeHtml(job.error)}</div>` : ""}
+        </div>
+      `;
+    })
+    .join("");
+
+  if (newlyFinished) {
+    loadLibrary();
+    showToast("Download completed!", "success");
+  }
+
+  return hasActive;
+}
+
+async function runCloudDownload(url, quality) {
+  const qualityLabel = el.singleQuality.options[el.singleQuality.selectedIndex]?.text || quality;
+  const job = {
+    id: `${Date.now()}-${Math.random().toString(16).slice(2, 6)}`,
+    title: url,
+    platform: detectPlatformClient(url) || "Web Media",
+    quality_label: qualityLabel,
+    status: "downloading",
+    progress: 45,
+    speed: "Preparing & streaming to browser...",
+    eta: "",
+    error: null,
+  };
+  state.cloudJobs.unshift(job);
+  renderJobs(state.cloudJobs);
+
+  try {
+    const payload = { url, quality };
+    const cookiesText = getSessionCookiesText();
+    if (cookiesText) payload.cookies_text = cookiesText;
+
+    const res = await fetch("/api/direct-download", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(payload),
+    });
+
+    if (!res.ok) {
+      const errData = await res.json().catch(() => ({}));
+      throw new Error(errData.error || `Download failed (${res.status})`);
+    }
+
+    const encodedName = res.headers.get("X-MediaFlow-Filename");
+    const filename = encodedName ? decodeURIComponent(encodedName) : "mediaflow_download";
+    const blob = await res.blob();
+    const objectUrl = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = objectUrl;
+    link.download = filename;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    setTimeout(() => URL.revokeObjectURL(objectUrl), 10000);
+
+    job.title = filename;
+    job.status = "completed";
+    job.progress = 100;
+    job.speed = "";
+    renderJobs(state.cloudJobs);
+    showToast("Download saved to your device!", "success");
+  } catch (err) {
+    job.status = "error";
+    job.progress = 100;
+    job.speed = "";
+    job.error = err.message;
+    renderJobs(state.cloudJobs);
+    showToast(err.message, "error");
+  }
+}
+
 /* Single Download */
 async function startSingleDownload() {
   const url = el.singleUrl.value.trim();
   const quality = el.singleQuality.value;
   if (!url) return showToast("Please paste a valid media URL.", "error");
+
+  if (state.cloudMode) {
+    el.singleUrl.value = "";
+    el.detectedPlatform.classList.add("hidden");
+    el.previewCard.classList.add("hidden");
+    el.downloadSingleBtn.disabled = true;
+    try {
+      await runCloudDownload(url, quality);
+    } finally {
+      el.downloadSingleBtn.disabled = false;
+    }
+    return;
+  }
 
   el.downloadSingleBtn.disabled = true;
   try {
@@ -353,6 +568,21 @@ el.downloadBulkBtn.addEventListener("click", async () => {
     .filter(Boolean);
   if (!urls.length) return showToast("Paste at least one URL.", "error");
 
+  if (state.cloudMode) {
+    const quality = el.bulkQuality.value;
+    el.bulkUrls.value = "";
+    el.bulkCounter.textContent = "0 links";
+    el.downloadBulkBtn.disabled = true;
+    try {
+      for (const u of urls) {
+        await runCloudDownload(u, quality);
+      }
+    } finally {
+      el.downloadBulkBtn.disabled = false;
+    }
+    return;
+  }
+
   el.downloadBulkBtn.disabled = true;
   try {
     const res = await fetch("/api/bulk", {
@@ -379,75 +609,15 @@ el.downloadBulkBtn.addEventListener("click", async () => {
 
 /* Queue Polling & Actions */
 async function pollJobs() {
+  if (state.cloudMode) {
+    renderJobs(state.cloudJobs);
+    return;
+  }
   try {
     const res = await fetch("/api/jobs");
     const data = await res.json();
     const jobs = data.jobs || [];
-
-    if (!jobs.length) {
-      el.queueSection.classList.add("hidden");
-      stopPolling();
-      return;
-    }
-
-    el.queueSection.classList.remove("hidden");
-    let hasActive = false;
-    let newlyFinished = false;
-
-    el.jobsList.innerHTML = jobs
-      .map((job) => {
-        const isActive = ["queued", "downloading", "processing"].includes(job.status);
-        if (isActive) {
-          hasActive = true;
-        }
-        if (job.status === "completed" && !state.previousCompleted.has(job.id)) {
-          state.previousCompleted.add(job.id);
-          newlyFinished = true;
-        }
-        if (job.status === "error") {
-          maybePromptCookies(job.error);
-        }
-
-        const isError = job.status === "error" || job.status === "cancelled";
-        const barClass = job.status === "completed" ? "done" : isError ? "err" : "";
-        const width = isError ? 100 : Math.max(2, job.progress || 0);
-
-        const actionBtn = isActive
-          ? `<button class="btn btn-danger btn-xs" data-job-action="cancel" data-job-id="${escapeHtml(job.id)}">Cancel</button>`
-          : isError
-          ? `<button class="btn btn-secondary btn-xs" data-job-action="retry" data-job-id="${escapeHtml(job.id)}">Retry</button>`
-          : "";
-
-        return `
-          <div class="job-item">
-            <div class="job-top">
-              <div>
-                <div class="job-title">${escapeHtml(job.title)}</div>
-                <div class="job-meta">${escapeHtml(job.platform)} • ${escapeHtml(job.quality_label)}</div>
-              </div>
-              <div class="job-badges">
-                ${actionBtn}
-                <span class="status-badge status-${escapeHtml(job.status)}">${escapeHtml(job.status)}</span>
-              </div>
-            </div>
-            <div class="progress-track">
-              <div class="progress-fill ${barClass}" style="width: ${width}%"></div>
-            </div>
-            <div class="job-foot">
-              <span>${job.status === "completed" ? "Saved to downloads/" : `${Math.round(job.progress || 0)}%`}</span>
-              <span>${escapeHtml(job.speed)}${job.eta ? ` • ETA ${escapeHtml(job.eta)}` : ""}</span>
-            </div>
-            ${job.error ? `<div class="job-error">${escapeHtml(job.error)}</div>` : ""}
-          </div>
-        `;
-      })
-      .join("");
-
-    if (newlyFinished) {
-      loadLibrary();
-      showToast("Download completed!", "success");
-    }
-
+    const hasActive = renderJobs(jobs);
     if (!hasActive) stopPolling();
   } catch {
     stopPolling();
@@ -494,6 +664,13 @@ function stopPolling() {
 }
 
 el.clearQueueBtn.addEventListener("click", async () => {
+  if (state.cloudMode) {
+    state.cloudJobs = state.cloudJobs.filter((j) =>
+      ["queued", "downloading", "processing"].includes(j.status)
+    );
+    renderJobs(state.cloudJobs);
+    return;
+  }
   await fetch("/api/jobs", { method: "DELETE" });
   pollJobs();
 });
@@ -616,8 +793,10 @@ el.clearAllBtn.addEventListener("click", async () => {
 });
 
 /* Initial Load */
-document.addEventListener("DOMContentLoaded", () => {
-  checkHealth();
-  loadLibrary();
-  startPolling();
+document.addEventListener("DOMContentLoaded", async () => {
+  await checkHealth();
+  if (!state.cloudMode) {
+    loadLibrary();
+    startPolling();
+  }
 });

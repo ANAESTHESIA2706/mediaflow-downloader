@@ -1,11 +1,14 @@
+import mimetypes
 import os
+import shutil
 import tempfile
 import zipfile
 from pathlib import Path
+from urllib.parse import quote
 
-from flask import Flask, jsonify, render_template, request, send_file
+from flask import Flask, Response, jsonify, render_template, request, send_file, stream_with_context
 
-from downloader import QUALITY_PROFILES, DownloadManager, is_ffmpeg_available
+from downloader import QUALITY_PROFILES, DownloadManager, is_cloud_mode, is_ffmpeg_available
 
 BASE_DIR = Path(__file__).parent
 DOWNLOAD_DIR = BASE_DIR / "downloads"
@@ -16,31 +19,59 @@ ALREADY_COMPRESSED_EXTS = {".mp4", ".mkv", ".webm", ".mov", ".mp3", ".m4a", ".op
 def create_app(download_dir: Path | None = None, cookie_file: Path | None = None) -> Flask:
     """Create and configure the MediaFlow Flask application."""
     flask_app = Flask(__name__)
-    target_dir = download_dir or DOWNLOAD_DIR
-    target_cookie_file = cookie_file or (target_dir.parent / "cookies.txt" if download_dir else COOKIE_FILE)
+    cloud_mode = is_cloud_mode()
+    target_dir = download_dir or (
+        Path(tempfile.gettempdir()) / "mediaflow_downloads" if cloud_mode else DOWNLOAD_DIR
+    )
+    target_cookie_file = cookie_file or (
+        target_dir.parent / "cookies.txt"
+        if download_dir
+        else (
+            Path(tempfile.gettempdir()) / "mediaflow_cookies_unused.txt"
+            if cloud_mode
+            else COOKIE_FILE
+        )
+    )
     manager = DownloadManager(target_dir, cookie_file=target_cookie_file)
     flask_app.extensions["download_manager"] = manager
 
     @flask_app.route("/")
     def index():
-        return render_template("index.html", quality_profiles=QUALITY_PROFILES)
+        return render_template("index.html", quality_profiles=QUALITY_PROFILES, cloud_mode=cloud_mode)
 
     @flask_app.route("/api/health", methods=["GET"])
     def api_health():
         return jsonify(
             {
                 "status": "ok",
+                "cloud_mode": cloud_mode,
                 "ffmpeg_available": is_ffmpeg_available(),
-                "auth": manager.get_auth_status(),
+                "auth": (
+                    {
+                        "mode": "cloud",
+                        "browser": "",
+                        "auto_browser": "",
+                        "has_cookie_file": False,
+                        "cookie_count": 0,
+                        "has_youtube_login": False,
+                        "allowed_browsers": [],
+                    }
+                    if cloud_mode
+                    else manager.get_auth_status()
+                ),
             }
         ), 200
 
     @flask_app.route("/api/auth/cookies", methods=["GET"])
     def api_get_cookies():
+        if cloud_mode:
+            return jsonify({"mode": "cloud", "cloud_mode": True, "has_cookie_file": False}), 200
         return jsonify(manager.get_auth_status()), 200
 
     @flask_app.route("/api/auth/cookies", methods=["POST"])
     def api_set_cookies():
+        if cloud_mode:
+            return jsonify({"error": "In cloud mode, cookies stay in your browser session only."}), 400
         if "file" in request.files:
             uploaded = request.files["file"]
             try:
@@ -60,19 +91,72 @@ def create_app(download_dir: Path | None = None, cookie_file: Path | None = None
 
     @flask_app.route("/api/auth/cookies", methods=["DELETE"])
     def api_delete_cookies():
+        if cloud_mode:
+            return jsonify({"mode": "cloud", "cloud_mode": True, "has_cookie_file": False}), 200
         return jsonify(manager.delete_cookies_file()), 200
 
     @flask_app.route("/api/info", methods=["POST"])
     def api_info():
         data = request.get_json(silent=True) or {}
         url = (data.get("url") or "").strip()
+        cookies_text = (data.get("cookies_text") or "").strip() or None if cloud_mode else None
         if not url:
             return jsonify({"error": "URL is required."}), 400
         try:
-            info = manager.fetch_info(url)
+            info = manager.fetch_info(url, cookies_text=cookies_text)
             return jsonify(info), 200
         except Exception as exc:
             return jsonify({"error": str(exc)}), 400
+
+    @flask_app.route("/api/direct-download", methods=["POST"])
+    def api_direct_download():
+        if request.is_json:
+            data = request.get_json(silent=True) or {}
+        else:
+            data = request.form
+
+        url = (data.get("url") or "").strip()
+        quality = (data.get("quality") or "best").strip()
+        cookies_text = (data.get("cookies_text") or "").strip() or None if cloud_mode else None
+
+        if not url:
+            return jsonify({"error": "Please enter a valid URL."}), 400
+
+        try:
+            tmpdir, output_path, _ = manager.download_to_temp(
+                url,
+                quality,
+                cookies_text=cookies_text,
+            )
+        except ValueError as exc:
+            return jsonify({"error": str(exc)}), 400
+        except Exception as exc:
+            return jsonify({"error": str(exc)}), 400
+
+        file_size = output_path.stat().st_size
+        mime_type = mimetypes.guess_type(output_path.name)[0] or "application/octet-stream"
+        encoded_name = quote(output_path.name)
+        ascii_fallback = output_path.name.encode("ascii", "ignore").decode("ascii") or "mediaflow_download"
+
+        def generate():
+            try:
+                with output_path.open("rb") as fh:
+                    while True:
+                        chunk = fh.read(64 * 1024)
+                        if not chunk:
+                            break
+                        yield chunk
+            finally:
+                shutil.rmtree(tmpdir, ignore_errors=True)
+
+        headers = {
+            "Content-Disposition": f"attachment; filename=\"{ascii_fallback}\"; filename*=UTF-8''{encoded_name}",
+            "Content-Length": str(file_size),
+            "X-MediaFlow-Filename": encoded_name,
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        }
+        return Response(stream_with_context(generate()), mimetype=mime_type, headers=headers)
 
     @flask_app.route("/api/download", methods=["POST"])
     def api_download():
