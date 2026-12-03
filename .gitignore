@@ -1,0 +1,20 @@
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+venv/
+.venv/
+
+# Downloaded media & local auth (never push large media files or session cookies to GitHub)
+downloads/
+cookies.txt
+cookies-*.txt
+*cookies*.txt
+settings.json
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
