@@ -17,6 +17,37 @@ MAX_COOKIE_FILE_BYTES = 2 * 1024 * 1024
 YOUTUBE_LOGIN_COOKIE_NAMES = frozenset(
     {"LOGIN_INFO", "SID", "__Secure-1PSID", "__Secure-3PSID", "SAPISID", "HSID", "SSID"}
 )
+AUTH_ERROR_MARKERS = (
+    "sign in to confirm",
+    "not a bot",
+    "login_required",
+    "login required",
+    "use --cookies",
+    "cookies-from-browser",
+    "http error 429",
+    "too many requests",
+    "empty media response",
+    "authentication",
+)
+
+
+def is_auth_required_error(exc: Exception | str) -> bool:
+    """Return True if an extraction/download error indicates login or cookie auth is needed."""
+    msg = ANSI_ESCAPE_RE.sub("", str(exc)).lower()
+    return any(marker in msg for marker in AUTH_ERROR_MARKERS)
+
+
+def summarize_browser_cookie_error(browser: str, exc: Exception) -> str:
+    """Turn raw yt-dlp browser-cookie extraction errors into a short, readable reason."""
+    msg = str(exc).lower()
+    name = browser.capitalize()
+    if "dpapi" in msg or "decrypt" in msg:
+        return f"{name}: Windows cookie encryption blocked access"
+    if "could not copy" in msg or "permission" in msg or "locked" in msg:
+        return f"{name}: close browser or use Firefox (DB locked)"
+    if "could not find" in msg or "no such file" in msg or "not exist" in msg:
+        return f"{name}: not installed"
+    return f"{name}: unavailable"
 
 
 def detect_js_runtimes() -> dict[str, dict[str, str]]:
@@ -164,8 +195,9 @@ class DownloadManager:
         self.download_dir = download_dir.resolve()
         self.download_dir.mkdir(parents=True, exist_ok=True)
         self.cookie_file = cookie_file.resolve() if cookie_file else (self.download_dir.parent / "cookies.txt")
-        self.cookie_mode = "file" if self.cookie_file.is_file() else "none"
+        self.cookie_mode = self._initial_cookie_mode()
         self.cookie_browser = ""
+        self._auto_browser = ""
         self.jobs: dict[str, dict] = {}
         self._cancelled_jobs: set[str] = set()
         self._lock = threading.Lock()
@@ -174,12 +206,22 @@ class DownloadManager:
             thread_name_prefix="mediaflow-dl",
         )
 
+    def _initial_cookie_mode(self) -> str:
+        if self.cookie_file.is_file():
+            try:
+                info = inspect_cookies_text(self.cookie_file.read_text(encoding="utf-8", errors="ignore"))
+                if info["cookie_count"] > 0:
+                    return "file"
+            except OSError:
+                pass
+        return "auto"
+
     def get_auth_status(self) -> dict:
         """Return current yt-dlp cookie authentication settings without exposing secrets."""
         with self._lock:
             has_file = self.cookie_file.is_file()
             if self.cookie_mode == "file" and not has_file:
-                self.cookie_mode = "none"
+                self.cookie_mode = "auto"
             cookie_info = {"cookie_count": 0, "has_youtube_login": False}
             if has_file:
                 try:
@@ -191,6 +233,7 @@ class DownloadManager:
             return {
                 "mode": self.cookie_mode,
                 "browser": self.cookie_browser,
+                "auto_browser": self._auto_browser,
                 "has_cookie_file": has_file,
                 "cookie_count": cookie_info["cookie_count"],
                 "has_youtube_login": cookie_info["has_youtube_login"],
@@ -198,14 +241,16 @@ class DownloadManager:
             }
 
     def set_cookie_auth(self, mode: str, browser: str = "") -> dict:
-        """Configure yt-dlp cookie authentication mode ('none', 'file', or 'browser')."""
-        mode = (mode or "none").strip().lower()
+        """Configure yt-dlp cookie authentication mode ('auto', 'none', 'file', or 'browser')."""
+        mode = (mode or "auto").strip().lower()
         browser = (browser or "").strip().lower()
 
         with self._lock:
-            if mode == "none":
-                self.cookie_mode = "none"
+            if mode in ("auto", "none"):
+                self.cookie_mode = mode
                 self.cookie_browser = ""
+                if mode == "none":
+                    self._auto_browser = ""
             elif mode == "file":
                 if not self.cookie_file.is_file():
                     raise ValueError("No cookies.txt file uploaded yet.")
@@ -219,7 +264,7 @@ class DownloadManager:
                 self.cookie_mode = "browser"
                 self.cookie_browser = browser
             else:
-                raise ValueError("Invalid auth mode. Expected 'none', 'file', or 'browser'.")
+                raise ValueError("Invalid auth mode. Expected 'auto', 'none', 'file', or 'browser'.")
 
         return self.get_auth_status()
 
@@ -253,30 +298,88 @@ class DownloadManager:
         return self.get_auth_status()
 
     def delete_cookies_file(self) -> dict:
-        """Remove the stored cookies.txt file and reset file mode if active."""
+        """Remove the stored cookies.txt file and fall back to auto mode if file mode was active."""
         if self.cookie_file.is_file():
             self.cookie_file.unlink()
         with self._lock:
             if self.cookie_mode == "file":
-                self.cookie_mode = "none"
+                self.cookie_mode = "auto"
         return self.get_auth_status()
 
-    def _apply_cookie_opts(self, ydl_opts: dict):
-        """Attach configured cookiefile/browser auth and local JS runtimes to yt-dlp."""
+    def _apply_cookie_opts(self, ydl_opts: dict, browser_override: str | None = None):
+        """Attach JS runtimes and cookiefile/browser auth options to yt-dlp."""
         js_runtimes = detect_js_runtimes()
         if js_runtimes:
             ydl_opts["js_runtimes"] = js_runtimes
             ydl_opts["remote_components"] = ["ejs:github"]
 
+        if browser_override is not None:
+            if browser_override in ALLOWED_COOKIE_BROWSERS:
+                ydl_opts["cookiesfrombrowser"] = (browser_override,)
+            return
+
         with self._lock:
             mode = self.cookie_mode
             browser = self.cookie_browser
+            auto_browser = self._auto_browser
             has_file = self.cookie_file.is_file()
 
         if mode == "file" and has_file:
             ydl_opts["cookiefile"] = str(self.cookie_file)
         elif mode == "browser" and browser in ALLOWED_COOKIE_BROWSERS:
             ydl_opts["cookiesfrombrowser"] = (browser,)
+        elif mode == "auto" and auto_browser in ALLOWED_COOKIE_BROWSERS:
+            ydl_opts["cookiesfrombrowser"] = (auto_browser,)
+
+    def _run_ydl_with_auto_fallback(self, url: str, build_opts, run_fn, on_retry=None):
+        """Execute a yt-dlp operation, automatically falling back to installed browser cookies in auto mode."""
+        with self._lock:
+            mode = self.cookie_mode
+            cached_auto = self._auto_browser
+
+        initial_opts = build_opts(None)
+        try:
+            return run_fn(initial_opts)
+        except DownloadCancelledError:
+            raise
+        except Exception as initial_exc:
+            if mode != "auto" or not is_auth_required_error(initial_exc):
+                raise
+
+            candidates = [b for b in ALLOWED_COOKIE_BROWSERS if b != cached_auto]
+            notes: list[str] = []
+
+            for browser in candidates:
+                if on_retry:
+                    on_retry(browser)
+                try:
+                    # Verify the browser cookie store is readable before running extraction
+                    yt_dlp.cookies.extract_cookies_from_browser(browser)
+                except Exception as probe_exc:
+                    notes.append(summarize_browser_cookie_error(browser, probe_exc))
+                    continue
+
+                try:
+                    result = run_fn(build_opts(browser))
+                    with self._lock:
+                        self._auto_browser = browser
+                    return result
+                except DownloadCancelledError:
+                    raise
+                except Exception as browser_exc:
+                    if is_auth_required_error(browser_exc):
+                        notes.append(f"{browser.capitalize()}: not signed in for this site")
+                        continue
+                    raise
+
+            clean_err = ANSI_ESCAPE_RE.sub("", str(initial_exc)).strip()
+            if notes:
+                detail = "; ".join(notes[:3])
+                raise RuntimeError(
+                    f"{clean_err} | Auto browser-cookie attempts: {detail}. "
+                    "Sign in via Firefox or upload cookies.txt in Authentication settings."
+                ) from initial_exc
+            raise
 
     def fetch_info(self, url: str) -> dict:
         """Fetch media metadata without downloading the media file."""
@@ -284,26 +387,32 @@ class DownloadManager:
         if not validate_url(url):
             raise ValueError("Please enter a valid http:// or https:// URL.")
 
-        ydl_opts = {
-            "quiet": True,
-            "no_warnings": True,
-            "noplaylist": True,
-            "skip_download": True,
-        }
-        self._apply_cookie_opts(ydl_opts)
-
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=False)
-            if not isinstance(info, dict):
-                raise ValueError("Could not extract media metadata.")
-            return {
-                "title": info.get("title") or "Untitled Media",
-                "uploader": info.get("uploader") or info.get("channel") or "Unknown Creator",
-                "duration": info.get("duration") or 0,
-                "thumbnail": info.get("thumbnail") or "",
-                "platform": detect_platform(url),
-                "url": url,
+        def build_opts(browser_override: str | None) -> dict:
+            opts = {
+                "quiet": True,
+                "no_warnings": True,
+                "noplaylist": True,
+                "skip_download": True,
             }
+            self._apply_cookie_opts(opts, browser_override=browser_override)
+            return opts
+
+        def run_extract(opts: dict) -> dict:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                info = ydl.extract_info(url, download=False)
+                if not isinstance(info, dict):
+                    raise ValueError("Could not extract media metadata.")
+                return info
+
+        info = self._run_ydl_with_auto_fallback(url, build_opts, run_extract)
+        return {
+            "title": info.get("title") or "Untitled Media",
+            "uploader": info.get("uploader") or info.get("channel") or "Unknown Creator",
+            "duration": info.get("duration") or 0,
+            "thumbnail": info.get("thumbnail") or "",
+            "platform": detect_platform(url),
+            "url": url,
+        }
 
     def start_download(self, url: str, quality: str = "best") -> dict:
         """Queue a single background download job and return its initial state."""
@@ -374,7 +483,13 @@ class DownloadManager:
             if job_id in self.jobs:
                 self.jobs[job_id].update(updates)
 
-    def _build_ydl_opts(self, job_id: str, quality: str, hook_state: dict) -> dict:
+    def _build_ydl_opts(
+        self,
+        job_id: str,
+        quality: str,
+        hook_state: dict,
+        browser_override: str | None = None,
+    ) -> dict:
         profile = QUALITY_PROFILES[quality]
 
         def progress_hook(d: dict):
@@ -436,7 +551,7 @@ class DownloadManager:
             "progress_hooks": [progress_hook],
             "postprocessor_hooks": [postprocessor_hook],
         }
-        self._apply_cookie_opts(ydl_opts)
+        self._apply_cookie_opts(ydl_opts, browser_override=browser_override)
 
         if profile["audio_only"]:
             pp = {
@@ -495,22 +610,42 @@ class DownloadManager:
         hook_state: dict = {}
         try:
             self._update_job(job_id, status="downloading")
-            ydl_opts = self._build_ydl_opts(job_id, quality, hook_state)
 
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                info = ydl.extract_info(url, download=True)
-                title = (info.get("title") if isinstance(info, dict) else None) or "Downloaded Media"
-                filename = self._resolve_output_filename(ydl, info or {}, quality, hook_state)
+            def build_opts(browser_override: str | None) -> dict:
+                hook_state.clear()
+                return self._build_ydl_opts(
+                    job_id,
+                    quality,
+                    hook_state,
+                    browser_override=browser_override,
+                )
 
+            def run_download(opts: dict) -> tuple[str, str | None]:
+                with yt_dlp.YoutubeDL(opts) as ydl:
+                    info = ydl.extract_info(url, download=True)
+                    title = (info.get("title") if isinstance(info, dict) else None) or "Downloaded Media"
+                    filename = self._resolve_output_filename(ydl, info or {}, quality, hook_state)
+                    return title, filename
+
+            def on_retry(browser: str):
                 self._update_job(
                     job_id,
-                    title=title,
-                    status="completed",
-                    progress=100.0,
-                    speed="",
+                    speed=f"Retrying with {browser.capitalize()} cookies...",
                     eta="",
-                    filename=filename,
                 )
+
+            title, filename = self._run_ydl_with_auto_fallback(
+                url, build_opts, run_download, on_retry=on_retry
+            )
+            self._update_job(
+                job_id,
+                title=title,
+                status="completed",
+                progress=100.0,
+                speed="",
+                eta="",
+                filename=filename,
+            )
         except DownloadCancelledError:
             self._update_job(
                 job_id,

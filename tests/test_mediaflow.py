@@ -236,9 +236,9 @@ def test_cookie_auth_endpoints_and_ydl_opts(tmp_path: Path):
     app.config["TESTING"] = True
     client = app.test_client()
 
-    # Initial status
+    # Initial status defaults to 'auto' when no cookies.txt exists
     status = client.get("/api/auth/cookies").get_json()
-    assert status["mode"] == "none"
+    assert status["mode"] == "auto"
     assert status["has_cookie_file"] is False
 
     # Reject invalid cookie file
@@ -311,8 +311,44 @@ def test_cookie_auth_endpoints_and_ydl_opts(tmp_path: Path):
     # Invalid browser rejected
     assert client.post("/api/auth/cookies", json={"mode": "browser", "browser": "ie6"}).status_code == 400
 
-    # Delete cookies.txt
+    # Switch back to file mode, then delete cookies.txt -> falls back to 'auto'
+    assert client.post("/api/auth/cookies", json={"mode": "file"}).status_code == 200
     del_res = client.delete("/api/auth/cookies")
     assert del_res.status_code == 200
     assert del_res.get_json()["has_cookie_file"] is False
+    assert del_res.get_json()["mode"] == "auto"
+
+
+def test_auto_browser_cookie_fallback(tmp_path: Path):
+    dl_dir = tmp_path / "downloads"
+    cookie_path = tmp_path / "cookies.txt"
+    app = create_app(download_dir=dl_dir, cookie_file=cookie_path)
+    app.config["TESTING"] = True
+    client = app.test_client()
+
+    seen_opts = []
+
+    class AutoFallbackFakeYDL(FakeYoutubeDL):
+        def extract_info(self, url: str, download: bool = False) -> dict:
+            if "cookiesfrombrowser" not in self.opts:
+                raise RuntimeError("ERROR: [youtube] xyz: Sign in to confirm you're not a bot.")
+            return super().extract_info(url, download=download)
+
+    def ydl_factory(opts):
+        seen_opts.append(dict(opts))
+        return AutoFallbackFakeYDL(opts, dl_dir)
+
+    with (
+        patch("downloader.yt_dlp.YoutubeDL", side_effect=ydl_factory),
+        patch("downloader.yt_dlp.cookies.extract_cookies_from_browser", return_value=[]),
+    ):
+        res = client.post("/api/info", json={"url": "https://www.youtube.com/watch?v=xyz"})
+        assert res.status_code == 200
+        assert res.get_json()["title"] == "Sample Test Video"
+        assert "cookiesfrombrowser" not in seen_opts[0]
+        assert seen_opts[1]["cookiesfrombrowser"] == ("firefox",)
+
+        # Subsequent call remembers auto_browser
+        auth_status = client.get("/api/auth/cookies").get_json()
+        assert auth_status["auto_browser"] == "firefox"
 

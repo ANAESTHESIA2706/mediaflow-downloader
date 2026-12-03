@@ -140,16 +140,17 @@
         <details id="authDetails" class="auth-panel">
           <summary class="auth-summary">
             <span>YouTube &amp; Site Authentication (Cookies)</span>
-            <span id="authStatusBadge" class="auth-badge">No Cookies</span>
+            <span id="authStatusBadge" class="auth-badge active">Auto</span>
           </summary>
           <div class="auth-body">
             <p class="auth-help">
-              If YouTube asks to <em>"Sign in to confirm you're not a bot"</em>, export a <code>cookies.txt</code> file from a signed-in browser session (recommended on Windows) or select a browser profile.
+              By default (<strong>Auto</strong>), MediaFlow downloads directly and automatically falls back to your installed browser cookies (Firefox, Chrome, Edge, Brave) if YouTube or Instagram asks to sign in. If Windows locks Chrome/Edge cookies while open, sign in via Firefox or upload <code>cookies.txt</code>.
             </p>
             <div class="auth-controls">
               <div class="field-group flex-1">
                 <label for="authModeSelect">Authentication Source</label>
                 <select id="authModeSelect" class="select-input">
+                  <option value="auto">Auto (Public → Browser Cookies)</option>
                   <option value="none">None (Public URLs only)</option>
                   <option value="file" id="authFileOption" disabled>Uploaded cookies.txt</option>
                   <option value="browser:firefox">Browser Cookies: Firefox</option>

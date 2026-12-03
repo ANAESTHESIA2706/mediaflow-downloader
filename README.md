@@ -64,10 +64,9 @@ Then open `http://<YOUR_PC_LOCAL_IP>:5000` in your phone's browser.
 1. **Single Download:** Paste a media URL (or click **Paste**), optionally click **Preview** to inspect the thumbnail, creator, and duration, choose a video resolution (`Best`, `1080p`, `720p`, `480p`) or audio format (`MP3 320/192 kbps`, `WAV`), and click **Download Now**.
 2. **Bulk Queue:** Switch to the **Bulk Queue** tab, paste multiple URLs (one per line), pick a target quality/format, and click **Queue All Downloads**. Live progress, speed, ETA, **Cancel**, and **Retry** controls appear in **Active & Recent Queue**.
 3. **Library & Export:** Open the **Library** tab to play downloaded video/audio directly in the browser (**Play**), download individual files (**Save**), remove files (**Delete** / **Clear All**), or bundle everything into a streamed archive (**Download All (.zip)**).
-4. **YouTube Authentication (Optional):** If YouTube returns *"Sign in to confirm you're not a bot"*, expand **YouTube & Site Authentication (Cookies)** at the bottom of the card:
-   - Export a Netscape-format `cookies.txt` from a **signed-in** YouTube browser tab (recommended on Windows) and click **Upload cookies.txt**, **or**
-   - Select a browser profile (e.g., **Browser Cookies: Firefox**) in **Authentication Source**.
-   - MediaFlow checks for signed-in YouTube cookies (`LOGIN_INFO`/`SID`), keeps `cookies.txt` strictly local (ignored by `.gitignore`), and never exposes cookie contents over the API.
+4. **Zero-Config YouTube & Instagram Auth (`Auto` Mode):** By default, MediaFlow runs in **Auto** mode — it downloads directly first and **automatically falls back to your installed browser cookies** (`Firefox`, `Chrome`, `Edge`, `Brave`, etc.) if YouTube or Instagram asks for sign-in.
+   - If Chrome or Edge on Windows blocks cookie reading while open (due to Windows cookie encryption/locking), either sign in via **Firefox** (works even while open) or expand **YouTube & Site Authentication (Cookies)** to upload a `cookies.txt` file once.
+   - MediaFlow keeps `cookies.txt` strictly local (ignored by `.gitignore`) and never exposes cookie contents over the API.
 
 ## REST API Endpoints
 

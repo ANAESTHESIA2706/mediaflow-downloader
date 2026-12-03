@@ -137,6 +137,15 @@ function applyAuthStatus(auth) {
     const label = auth.browser.charAt(0).toUpperCase() + auth.browser.slice(1);
     el.authStatusBadge.textContent = `Browser: ${label}`;
     el.authStatusBadge.classList.add("active");
+  } else if (auth.mode === "auto") {
+    el.authModeSelect.value = "auto";
+    if (auth.auto_browser) {
+      const label = auth.auto_browser.charAt(0).toUpperCase() + auth.auto_browser.slice(1);
+      el.authStatusBadge.textContent = `Auto (${label})`;
+    } else {
+      el.authStatusBadge.textContent = "Auto";
+    }
+    el.authStatusBadge.classList.add("active");
   } else {
     el.authModeSelect.value = "none";
     el.authStatusBadge.textContent = "No Cookies";
@@ -152,8 +161,10 @@ function maybePromptCookies(errMessage) {
 
 el.authModeSelect.addEventListener("change", async () => {
   const val = el.authModeSelect.value;
-  let payload = { mode: "none", browser: "" };
-  if (val === "file") {
+  let payload = { mode: "auto", browser: "" };
+  if (val === "none") {
+    payload = { mode: "none", browser: "" };
+  } else if (val === "file") {
     payload = { mode: "file", browser: "" };
   } else if (val.startsWith("browser:")) {
     payload = { mode: "browser", browser: val.split(":")[1] };
